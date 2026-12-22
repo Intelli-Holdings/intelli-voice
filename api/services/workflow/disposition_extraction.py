@@ -23,6 +23,7 @@ that happened to be active when it ended.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any
@@ -41,7 +42,7 @@ from api.schemas.workflow_configurations import (
     DEFAULT_CALL_DISPOSITION_OPTIONS,
     CallDispositionOption,
 )
-from api.services.gen_ai.json_parser import parse_llm_json
+from api.services.gen_ai import parse_llm_response
 from api.services.pipecat.tracing_config import ensure_tracing
 from api.services.workflow.conversation_history import (
     build_conversation_history,
@@ -126,7 +127,12 @@ class DispositionExtractionService:
             return None
 
         try:
-            messages = [{"role": "user", "content": self._build_user_prompt()}]
+            messages = [
+                {
+                    "role": "user",
+                    "content": await asyncio.to_thread(self._build_user_prompt),
+                }
+            ]
             inference_context = LLMContext()
             inference_context.set_messages(messages)
             response = await self._run_inference(
@@ -143,7 +149,7 @@ class DispositionExtractionService:
                 )
                 return None
 
-            extracted = parse_llm_json(response)
+            extracted = parse_llm_response(response, expected="json")
             if not isinstance(extracted, dict):
                 if raise_on_error:
                     raise ExtractionResponseError("Invalid disposition response")
