@@ -9,6 +9,7 @@ from fastapi import HTTPException
 from loguru import logger
 
 from api.services.telephony.registry import (
+    ManagedProvisioning,
     ProviderSpec,
     ProviderUIField,
     ProviderUIMetadata,
@@ -18,10 +19,12 @@ from api.services.telephony.registry import (
 from api.utils.common import get_backend_endpoints
 
 from .config import (
+    MANAGED_CONFIGURATION_NAME,
     CloudonixConfigurationRequest,
     CloudonixTrunkSettings,
 )
 from .provider import CLOUDONIX_API_BASE_URL, CloudonixProvider
+from .provisioning import fetch_managed_cloudonix_credentials
 from .regions import CLOUDONIX_REGION_NAMES, get_cloudonix_region
 from .setup import resolve_setup_checklist
 from .transport import create_transport
@@ -710,6 +713,10 @@ async def _preprocess_credentials_on_save(
     credentials: dict[str, Any],
     existing_credentials: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    if "api_key" not in credentials and (existing_credentials or {}).get("api_key"):
+        credentials = {**credentials, "api_key": existing_credentials["api_key"]}
+    elif credentials.get("api_key") is None:
+        credentials = {k: v for k, v in credentials.items() if k != "api_key"}
     credentials = await _fetch_domain_uuid(credentials)
     return await _ensure_application_name(credentials)
 
@@ -724,6 +731,14 @@ _UI_METADATA = ProviderUIMetadata(
             type="password",
             sensitive=True,
             description="Cloudonix API Bearer Token",
+        ),
+        ProviderUIField(
+            name="api_key",
+            label="Webhook API Key",
+            type="password",
+            required=False,
+            sensitive=True,
+            description="Key sent by Cloudonix on voice, transfer and status callbacks. Defaults to the bearer token.",
         ),
         ProviderUIField(
             name="domain_id",
@@ -768,6 +783,7 @@ SPEC = ProviderSpec(
         "application_id",
         "application_uuid",
         "managed_by",
+        "managed_owner_id",
         "provisioning_id",
     ),
     account_scoped_server_managed_credential_fields=(
@@ -781,6 +797,11 @@ SPEC = ProviderSpec(
     trunk_settings_cls=CloudonixTrunkSettings,
     apply_trunk_on_save=_apply_trunk_on_save,
     remove_trunk_on_delete=_remove_trunk_on_delete,
+    # Every organization gets a Cloudonix domain of its own, on OSS and hosted.
+    managed_provisioning=ManagedProvisioning(
+        configuration_name=MANAGED_CONFIGURATION_NAME,
+        fetch_credentials=fetch_managed_cloudonix_credentials,
+    ),
 )
 
 

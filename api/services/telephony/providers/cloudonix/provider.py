@@ -3,6 +3,7 @@ Cloudonix implementation of the TelephonyProvider interface.
 """
 
 import asyncio
+import hmac
 import json
 import re
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
@@ -42,13 +43,6 @@ CLOUDONIX_API_BASE_URL = "https://api.cloudonix.io"
 # stream opens. The agent-stream route holds an org concurrency slot while we
 # wait, so an idle socket must not be able to hold it indefinitely.
 AGENT_STREAM_HANDSHAKE_TIMEOUT_S = 10
-
-
-def _key_tail(key: str | None) -> str:
-    """Last 8 characters of an API key, for logs that compare two keys."""
-    if not key:
-        return "MISSING"
-    return key[-8:] if len(key) > 8 else "SHORT_KEY"
 
 
 def _inbound_transports(
@@ -104,6 +98,9 @@ class CloudonixProvider(TelephonyProvider):
                 - from_numbers: List of phone numbers to use (optional, fetched from API if not provided)
         """
         self.bearer_token = config.get("bearer_token")
+        self._status_callback_key = (
+            self.bearer_token if config.get("api_key") is None else config["api_key"]
+        )
         self.domain_id = self._normalize_domain(config.get("domain_id"))
         self.domain_uuid = config.get("domain_uuid")
         self.application_name = config.get("application_name")
@@ -700,6 +697,7 @@ class CloudonixProvider(TelephonyProvider):
                     "outbound" if start_context == "outbound-api" else "inbound"
                 ),
                 "cloudonix_context": start_context,
+                "telephony_configuration_id": config.id,
             }
             await db_client.update_workflow_run(
                 run_id=workflow_run_id,
@@ -959,6 +957,17 @@ class CloudonixProvider(TelephonyProvider):
             webhook_account_id
         ) == CloudonixProvider._normalize_domain(stored_domain)
 
+    def verify_status_callback_key(self, key: str | None) -> bool:
+        """Verify the application key, falling back to the domain key for legacy configurations."""
+        expected = self._status_callback_key
+        return (
+            isinstance(key, str)
+            and bool(key)
+            and isinstance(expected, str)
+            and bool(expected)
+            and hmac.compare_digest(key.encode(), expected.encode())
+        )
+
     async def verify_inbound_signature(
         self,
         url: str,
@@ -966,45 +975,7 @@ class CloudonixProvider(TelephonyProvider):
         headers: Dict[str, str],
         body: str = "",
     ) -> bool:
-        """
-        Verify the API key of an inbound Cloudonix webhook for security.
-
-        Cloudonix uses ``x-cx-apikey`` header validation instead of signature
-        verification. The API key from the webhook should match the
-        bearer_token in our configuration.
-        """
-        api_key = headers.get("x-cx-apikey", "")
-        if not api_key:
-            logger.warning("No x-cx-apikey provided in Cloudonix webhook")
-            return False
-
-        # The bearer_token in config is the same as x-cx-apikey header value
-        if not self.bearer_token:
-            logger.warning("No bearer_token configured for Cloudonix provider")
-            return False
-
-        # Compare the API keys
-        is_valid = api_key == self.bearer_token
-
-        if is_valid:
-            logger.info(
-                f"Cloudonix x-cx-apikey validation successful for "
-                f"domain={self.domain_id}"
-            )
-        else:
-            # A mismatch here usually means the config this request resolved to
-            # is not the one Cloudonix called: the key belongs to whichever
-            # domain took the call, the expected key to whatever the inbound
-            # route matched. Print both tails so the two can be told apart.
-            logger.warning(
-                f"Cloudonix x-cx-apikey validation failed. Received key ending "
-                f"with ...{_key_tail(api_key)}, expected key ending with "
-                f"...{_key_tail(self.bearer_token)} "
-                f"(matched config domain={self.domain_id}, "
-                f"application={self.application_name})"
-            )
-
-        return True  # TODO: update this post clarification from cloudonix
+        return self.verify_status_callback_key(headers.get("x-cx-apikey"))
 
     async def configure_inbound(
         self, address: str, webhook_url: Optional[str]
@@ -1384,12 +1355,28 @@ class CloudonixProvider(TelephonyProvider):
 
     # ======== CALL TRANSFER METHODS ========
     @staticmethod
-    def _conference_join_cxml(conference_name: str, callback_url: str) -> str:
-        """CXML the destination leg runs once it answers: join the conference."""
+    def _conference_join_cxml(
+        conference_name: str,
+        callback_url: str,
+        introduction_audio_url: str | None = None,
+    ) -> str:
+        """CXML the destination leg runs once it answers: join the conference.
+
+        With a transfer introduction the destination first hears the generated
+        call summary (the same clip played to both parties) instead of the
+        canned line. ``<Play>`` completes before the leg enters the conference,
+        so the summary is heard in full before bridging.
+        """
+        if introduction_audio_url:
+            preamble = f"<Play>{introduction_audio_url}</Play>"
+        else:
+            preamble = (
+                "<Say>You have answered a transfer call. Connecting you now.</Say>"
+            )
         return (
             '<?xml version="1.0" encoding="UTF-8"?>'
             "<Response>"
-            "<Say>You have answered a transfer call. Connecting you now.</Say>"
+            f"{preamble}"
             "<Dial>"
             f'<Conference endConferenceOnExit="true" statusCallback="{callback_url}" statusCallbackEvent="join" holdMusic="false">{conference_name}</Conference>'
             "</Dial>"
@@ -1427,6 +1414,10 @@ class CloudonixProvider(TelephonyProvider):
                 "is required to place the transfer call."
             )
 
+        # Pop before merging kwargs into the API payload: this is a Dograh
+        # concept (the generated summary clip), not a Cloudonix call parameter.
+        introduction_audio_url = kwargs.pop("introduction_audio_url", None)
+
         backend_endpoint, _ = await get_backend_endpoints()
         callback_url = f"{backend_endpoint}/api/v1/telephony/cloudonix/transfer-result/{transfer_id}"
 
@@ -1434,7 +1425,9 @@ class CloudonixProvider(TelephonyProvider):
         data: Dict[str, Any] = {
             "destination": destination,
             "caller-id": from_number,
-            "cxml": self._conference_join_cxml(conference_name, callback_url),
+            "cxml": self._conference_join_cxml(
+                conference_name, callback_url, introduction_audio_url
+            ),
             "callback": callback_url,
             "timeout": timeout,
         }
@@ -1483,3 +1476,41 @@ class CloudonixProvider(TelephonyProvider):
     def supports_transfers(self) -> bool:
         """Cloudonix supports conference-based call transfers."""
         return True
+
+    def supports_transfer_introduction(self) -> bool:
+        """Cloudonix can play a transfer introduction to both parties.
+
+        The summary clip is inlined as a ``<Play>`` in both the destination
+        dial CXML and the caller fork CXML, so each party hears it before the
+        conference bridges.
+        """
+        return True
+
+    async def end_transfer_leg(self, call_sid: str) -> None:
+        """Best-effort termination of a transfer destination leg.
+
+        Called when the transfer wait ends without the destination joining
+        (e.g. a genuine timeout or a lost callback), so the dangling destination
+        session does not stay live. ``call_sid`` is the Cloudonix session token
+        returned by ``transfer_call``; terminating it uses the same session
+        DELETE primitive as the hangup strategy. Never raises.
+        """
+        endpoint = (
+            f"{self.base_url}/customers/self/domains/{self.domain_id}"
+            f"/sessions/{call_sid}"
+        )
+        try:
+            async with (
+                aiohttp.ClientSession(
+                    timeout=aiohttp.ClientTimeout(total=5)
+                ) as session,
+                session.delete(endpoint, headers=self._get_auth_headers()) as response,
+            ):
+                if response.status not in (200, 204, 404):
+                    logger.warning(
+                        "Cloudonix transfer cleanup returned {}", response.status
+                    )
+        except (aiohttp.ClientError, TimeoutError) as error:
+            logger.warning(
+                "Cloudonix transfer cleanup failed error={}", type(error).__name__
+            )
